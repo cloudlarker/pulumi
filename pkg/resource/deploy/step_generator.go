@@ -848,14 +848,6 @@ func (sg *stepGenerator) generateResourceSteps(
 		return nil, false, fmt.Errorf("normalizing resource goal for %s after state migration: %w", urn, err)
 	}
 
-	// source_eval stamps all per-property dependencies onto goal.Properties as OutputValue deps.
-	// Populate goal.PropertyDependencies from those values (it is the step generator's job to derive
-	// this map; source_eval does not set it), then downgrade to plain values so the rest of the engine
-	// (provider Check calls, state storage) continues to see the historical shape. Remote components
-	// do not reach the step generator; their OutputValues flow through Construct untouched.
-	goal.PropertyDependencies = extractPropertyDependencies(goal.Properties, goal.PropertyDependencies)
-	goal.Properties = downgradeOutputValues(goal.Properties)
-
 	old, invalid, alias := sg.getOldResource(urn, goal.Name, goal.Type, goal.Parent, goal.Aliases)
 
 	var aliasUrns []resource.URN
@@ -934,6 +926,16 @@ func (sg *stepGenerator) generateResourceSteps(
 		for _, aliasURN := range aliasUrns {
 			sg.providers[aliasURN] = new
 		}
+	}
+
+	if !goal.Custom || goal.ID != "" {
+		// Components and imported custom resources bypass prov.Check (or terminate before Check
+		// runs), so mirror what runCheck does for regular custom resources: derive per-property
+		// dependencies from the OutputValue deps on goal.Properties and downgrade the inputs to
+		// plain values for state storage. Provider resources go through CheckConfig which now
+		// preserves OutputValue deps on the wire, so they do not need this fallback.
+		new.PropertyDependencies = extractPropertyDependencies(goal.Properties)
+		new.Inputs = resource.ToResourcePropertyMap(downgradeOutputValues(goal.Properties))
 	}
 
 	// If we're doing refreshes then this is the point where we need to fire off a refresh step for this
@@ -1413,8 +1415,6 @@ func (sg *stepGenerator) continueStepsFromImport(
 
 	// Ensure the provider is okay with this resource and fetch the inputs to pass to subsequent methods.
 	if prov != nil {
-		var resp plugin.CheckResponse
-
 		checkInputs := prov.Check
 		if !isTargeted {
 			// If not targeted, stub out the provider check and use the old inputs directly.
@@ -1427,16 +1427,17 @@ func (sg *stepGenerator) continueStepsFromImport(
 		// invalid (they got deleted) so don't consider them. Similarly, if the old resource was External,
 		// don't consider those inputs since Pulumi does not own them. Finally, if the resource has been
 		// targeted for replacement, ignore its old state.
+		var req plugin.CheckRequest
 		if recreating || wasExternal || sg.isTargetedReplace(urn, old) || old == nil {
-			resp, err = checkInputs(context.TODO(), plugin.CheckRequest{
+			req = plugin.CheckRequest{
 				URN:           urn,
 				NewInputs:     goal.Properties,
 				AllowUnknowns: allowUnknowns,
 				RandomSeed:    randomSeed,
 				Autonaming:    autonaming,
-			})
+			}
 		} else {
-			resp, err = checkInputs(context.TODO(), plugin.CheckRequest{
+			req = plugin.CheckRequest{
 				URN:           urn,
 				OldInputs:     resource.FromResourcePropertyMap(oldInputs),
 				NewInputs:     resource.FromResourcePropertyMap(inputs),
@@ -1444,13 +1445,15 @@ func (sg *stepGenerator) continueStepsFromImport(
 				AllowUnknowns: allowUnknowns,
 				RandomSeed:    randomSeed,
 				Autonaming:    autonaming,
-			})
+			}
 		}
-		inputs = resource.ToResourcePropertyMap(resp.Properties)
+		var failures []plugin.CheckFailure
+		inputs, new.PropertyDependencies, failures, err = runCheck(
+			context.TODO(), checkInputs, req, nil)
 
 		if err != nil {
 			return nil, false, err
-		} else if issueCheckErrors(sg.deployment, new, urn, resp.Failures) {
+		} else if issueCheckErrors(sg.deployment, new, urn, failures) {
 			invalid = true
 		}
 		new.Inputs = inputs
@@ -2113,15 +2116,15 @@ func (sg *stepGenerator) continueStepsFromDiff(diffEvent ContinueResourceDiffEve
 			//
 			// Note that if we're performing a targeted replace, we already have the correct inputs.
 			if prov != nil && !sg.isTargetedReplace(urn, old) {
-				resp, err := prov.Check(context.TODO(), plugin.CheckRequest{
+				var inputs resource.PropertyMap
+				var failures []plugin.CheckFailure
+				inputs, new.PropertyDependencies, failures, err = runCheck(context.TODO(), prov.Check, plugin.CheckRequest{
 					URN:           urn,
 					NewInputs:     goal.Properties,
 					AllowUnknowns: allowUnknowns,
 					RandomSeed:    randomSeed,
 					Autonaming:    autonaming,
-				})
-				failures := resp.Failures
-				inputs := resource.ToResourcePropertyMap(resp.Properties)
+				}, nil)
 				if err != nil {
 					return nil, err
 				} else if issueCheckErrors(sg.deployment, new, urn, failures) {
@@ -3885,29 +3888,39 @@ func unwrapSecretsAndOutputs(value property.Value) property.Value {
 // extractPropertyDependencies returns the per-property dependency map derived from the OutputValue
 // deps carried on each top-level value in m, unioned with the entries already present in existing.
 // Returns nil if the result would be empty.
-func extractPropertyDependencies(
-	m property.Map, existing map[resource.PropertyKey][]resource.URN,
-) map[resource.PropertyKey][]resource.URN {
+func extractPropertyDependencies(m property.Map) map[resource.PropertyKey][]resource.URN {
 	var result map[resource.PropertyKey][]resource.URN
-	add := func(k resource.PropertyKey, deps []resource.URN) {
-		if len(deps) == 0 {
-			return
-		}
-		if result == nil {
-			result = map[resource.PropertyKey][]resource.URN{}
-		}
-		result[k] = deps
-	}
 	for k, v := range m.All() {
-		pk := resource.PropertyKey(k)
-		add(pk, extendOutputDependencies(existing[pk], v))
-	}
-	for k, deps := range existing {
-		if _, has := result[k]; !has {
-			add(k, deps)
+		if deps := extendOutputDependencies(nil, v); len(deps) > 0 {
+			if result == nil {
+				result = map[resource.PropertyKey][]resource.URN{}
+			}
+			result[resource.PropertyKey(k)] = deps
 		}
 	}
 	return result
+}
+
+// runCheck calls the provider's Check with `req`. The caller passes top-level `newDeps` (goal
+// PropertyDependencies); runCheck stamps them onto `req.NewInputs` as OutputValue dependencies so they
+// cross the provider boundary. The returned per-property dependency map is derived from the OutputValues
+// on the response -- the response is the authoritative post-Check view, so renames, adds, or drops in
+// keys and deps all follow through. The returned inputs are downgraded back to plain values so
+// downstream engine code sees plain inputs with deps carried in the per-property dependency map.
+func runCheck(
+	ctx context.Context,
+	checkFn func(context.Context, plugin.CheckRequest) (plugin.CheckResponse, error),
+	req plugin.CheckRequest,
+	newDeps map[resource.PropertyKey][]resource.URN,
+) (resource.PropertyMap, map[resource.PropertyKey][]resource.URN, []plugin.CheckFailure, error) {
+	resp, err := checkFn(ctx, req)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	newPropertyDependencies := extractPropertyDependencies(resp.Properties)
+	inputs := resource.ToResourcePropertyMap(downgradeOutputValues(resp.Properties))
+	return inputs, newPropertyDependencies, resp.Failures, nil
 }
 
 // downgradeOutputValues recursively strips dependency information from a [property.Map].
