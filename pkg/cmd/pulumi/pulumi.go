@@ -603,7 +603,7 @@ func NewPulumiCmd(hm *hints.Manager) (*cobra.Command, func()) {
 			Name: "AI Commands",
 			Commands: []*cobra.Command{
 				neo.NewNeoCmd(),
-				skill.NewSkillCmd(),
+				skill.NewSkillCmd(hm),
 			},
 		},
 	})

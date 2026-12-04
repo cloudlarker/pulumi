@@ -30,13 +30,14 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/pulumi/pulumi/pkg/v3/cmd/pulumi/constrictor"
+	"github.com/pulumi/pulumi/pkg/v3/cmd/pulumi/hints"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/util/cmdutil"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/util/contract"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/workspace"
 )
 
 // NewSkillCmd creates the `pulumi skill` command group.
-func NewSkillCmd() *cobra.Command {
+func NewSkillCmd(hm *hints.Manager) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "skill",
 		Short: "Work with Pulumi's agent skills for AI coding agents",
@@ -48,13 +49,13 @@ func NewSkillCmd() *cobra.Command {
 	}
 	constrictor.AttachArguments(cmd, constrictor.NoArgs)
 
-	cmd.AddCommand(newListCmd())
-	cmd.AddCommand(newGetCmd())
-	cmd.AddCommand(newInstallCmd())
+	cmd.AddCommand(newListCmd(hm))
+	cmd.AddCommand(newGetCmd(hm))
+	cmd.AddCommand(newInstallCmd(hm))
 	return cmd
 }
 
-func newListCmd() *cobra.Command {
+func newListCmd(hm *hints.Manager) *cobra.Command {
 	var output string
 	cmd := &cobra.Command{
 		Use:     "list",
@@ -62,6 +63,7 @@ func newListCmd() *cobra.Command {
 		Long:    "List the agent skills Pulumi offers, from the latest release of https://github.com/" + repository + ".",
 		Example: "  pulumi skill list\n  pulumi skill list --output json",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			hm.Suppress()
 			if output != "default" && output != "json" {
 				return fmt.Errorf("invalid --output %q: must be default or json", output)
 			}
@@ -130,7 +132,7 @@ func printList(w io.Writer, rel release, truncateDescriptions bool) error {
 	return err
 }
 
-func newGetCmd() *cobra.Command {
+func newGetCmd(hm *hints.Manager) *cobra.Command {
 	var file string
 	cmd := &cobra.Command{
 		Use:   "get",
@@ -142,6 +144,7 @@ func newGetCmd() *cobra.Command {
 		Example: "  pulumi skill get pulumi-overview\n" +
 			"  pulumi skill get pulumi-create-agent --file references/cli-contract.md",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			hm.Suppress()
 			rel, err := fetchRelease(cmd.Context())
 			if err != nil {
 				return err
@@ -205,7 +208,7 @@ func truncate(s string, n int) string {
 	return strings.TrimSpace(s[:n-3]) + "..."
 }
 
-func newInstallCmd() *cobra.Command {
+func newInstallCmd(hm *hints.Manager) *cobra.Command {
 	var scope string
 	cmd := &cobra.Command{
 		Use:   "install",
@@ -226,6 +229,7 @@ func newInstallCmd() *cobra.Command {
 			"  pulumi skill install pulumi-overview pulumi-esc\n" +
 			"  pulumi skill install --scope project",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			hm.Suppress()
 			return runInstall(cmd, args, scope)
 		},
 	}
